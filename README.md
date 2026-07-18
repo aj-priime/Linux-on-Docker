@@ -12,6 +12,8 @@ practice.
 - [Step 4: Install Tools](#step-4-install-tools)
 - [Step 5: Stopping / Restarting vs Recreating](#step-5-stopping--restarting-vs-recreating)
 - [Step 6: Reproducible Builds with a Dockerfile](#step-6-reproducible-builds-with-a-dockerfile)
+- [Running Docker Without Root/Admin](#running-docker-without-rootadmin)
+- [Host vs Container: How to Tell Where You Are](#host-vs-container-how-to-tell-where-you-are)
 - [Troubleshooting](#troubleshooting)
 - [Best Practices](#best-practices)
 - [References](#references)
@@ -126,6 +128,104 @@ docker run -it my-kali:v1
 and bake the result into a new, shareable image. Anyone with this
 repository can now reproduce the exact same environment.
 
+## Running Docker Without Root/Admin
+
+Running Docker as root/admin all the time is a habit worth breaking early —
+it's one of the first things flagged in a real security review. The setup
+differs by OS.
+
+### Linux
+
+```bash
+sudo groupadd docker                      # only if the group doesn't already exist
+sudo adduser dockeruser                   # create the new host user
+sudo usermod -aG docker dockeruser        # grant Docker access via group membership
+sudo systemctl restart docker             # re-apply socket permissions
+```
+
+Then start a fresh session as that user (group changes need a new login):
+
+```bash
+su - dockeruser
+docker info                               # should work without sudo
+```
+
+**Important nuance:** the `docker` group is a *convenience* boundary, not a
+strong *security* boundary. Any member of it can mount the host's entire
+filesystem into a container and read/write it as root — so it's effectively
+root-equivalent access, just without typing `sudo`. It's still standard
+practice (cleaner workflow, no accidental host-root mistakes), but for a
+genuine security boundary, look into **Docker rootless mode**, which runs
+the daemon itself as a non-root user via Linux user namespaces.
+
+### Windows (Docker Desktop)
+
+Linux commands (`adduser`, `usermod`, `groupadd`) don't exist on Windows.
+The equivalent is a local Windows group called `docker-users`, and setup
+requires an **elevated (Administrator)** terminal:
+
+```powershell
+net user josephdocker P@ssword123! /add            # create local Windows user
+net localgroup docker-users josephdocker /add      # grant Docker access
+net localgroup docker-users                         # confirm membership
+```
+
+Then switch to that user for day-to-day work — never stay in the elevated
+window longer than needed:
+
+```powershell
+runas /user:YOURPC\josephdocker cmd
+docker --version
+docker ps -a
+```
+
+**Caveat:** Docker Desktop on Windows runs containers inside a hidden WSL2
+Linux VM under the hood. The Windows-user distinction controls *who on the
+machine can issue Docker commands* — it isn't the same fine-grained
+isolation you'd get from native Linux user separation, but it's still good
+practice and worth documenting.
+
+## Host vs Container: How to Tell Where You Are
+
+This is one of the most common early mixups with Docker, and it's worth
+learning to spot on sight: **your prompt tells you which layer you're on.**
+
+| Prompt looks like... | You are... |
+|---|---|
+| `C:\Users\you>` or `PS C:\Users\you>` | On the Windows **host** |
+| `you@hostname:~$` | On a Linux **host** |
+| `┌──(root㉿6863fb34e852)-[/]` or `bash-5.2#` with a random hex/short hostname | **Inside a container** — that hex string is a Docker-generated container ID, never a real machine name |
+
+**Why it matters:** commands like `docker run`, `docker ps`, `docker rm`,
+`adduser`, `usermod`, and `groupadd` for *Docker's own user/group setup*
+only make sense on the **host** — Docker manages containers from the
+outside. A container has no idea it's inside Docker, and running
+`docker ...` commands *inside* a container will always fail:
+
+```
+bash: docker: command not found
+```
+
+That single error is almost always the tell. A worked example from real
+troubleshooting:
+
+1. Ran `sudo adduser dockeruser` and `usermod -aG docker ...` — but the
+   prompt was actually `┌──(root㉿6863fb34e852)-[/]`, i.e. **inside the
+   Kali container**. Those users only ever existed inside that container's
+   own filesystem and vanished with it — they never touched the host at all.
+2. Ran `sudo find / -iname docker` from inside the same container — came
+   back empty. Correct result: Docker itself doesn't exist inside a
+   container it's running, by design.
+3. `whoami` returned `root` with no login prompt — another giveaway, since
+   Kali's Docker image drops you straight into root with no authentication
+   step, unlike a real host login.
+4. Typing `exit` returned to the actual host (Windows, in this case),
+   confirmed by `docker --version` finally returning a real version number.
+
+If you ever get `command not found` for a command that "was just working,"
+check your prompt before anything else — it's very likely you're one `exit`
+away from where you meant to be.
+
 ## Troubleshooting
 
 | Symptom | Likely Cause | Fix |
@@ -136,6 +236,10 @@ repository can now reproduce the exact same environment.
 | Confusing container disappearance of installed tools | Used `docker run` again instead of `docker start` | Always `docker start -ai <name>` to resume existing work. |
 | Disk filling up | Unused images/containers/build cache accumulating | `docker system df` to check, `docker system prune` to clean (review what it removes first). |
 | Unexpected behavior on Apple Silicon | Image running under x86_64 emulation | `docker inspect --format '{{.Architecture}}' <image>` to confirm. |
+| `docker: command not found` after everything "was working" | You're inside a container, not on the host | Check your prompt (see [Host vs Container](#host-vs-container-how-to-tell-where-you-are)); run `exit` to get back to the host. |
+| `Error response from daemon: no such container: <name>` | Wrong exact name — container names are **case-sensitive** (`kali-box` ≠ `Kali-Box`) | Run `docker ps -a` and copy the exact string from the `NAMES` column rather than retyping from memory. |
+| `net localgroup ... /add` returns Access Denied (Windows) | Terminal isn't elevated | Reopen PowerShell/CMD via "Run as administrator," then re-run; drop back to a normal terminal afterward for daily use. |
+| `usermod: group 'docker' does not exist` (Linux) | Install method skipped creating the group | `sudo groupadd docker`, then retry `usermod`, then `sudo systemctl restart docker`. |
 
 ## Best Practices
 
